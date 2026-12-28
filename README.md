@@ -25,7 +25,7 @@ id
 
 | 变量 | 含义 |
 | --- | --- |
-| `WEB_PASSWORD` | 必填，12 到 256 字节的网页访问密码。可用 `openssl rand -hex 24` 生成 |
+| `WEB_PASSWORD` | 必填，8 到 256 字节的网页访问密码。可用 `openssl rand -hex 24` 生成 |
 | `BOOKS_DIR` | NAS 上的下载根目录，默认 `./books`，容器中为 `/downloads` |
 | `STATE_DIR` | 单独的配置目录，默认 `./data`，容器中为 `/data` |
 | `PUID`、`PGID` | 对上述目录有读写权限的用户和组编号，默认均为 1000 |

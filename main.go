@@ -56,10 +56,17 @@ func main() {
 	}
 }
 
+func validateWebPassword(password string) error {
+	if len(password) < 8 || len(password) > 256 {
+		return errors.New("WEB_PASSWORD 长度须为 8–256 字节")
+	}
+	return nil
+}
+
 func run() error {
 	password := os.Getenv("WEB_PASSWORD")
-	if len(password) < 12 || len(password) > 256 {
-		return errors.New("WEB_PASSWORD 长度须为 12–256 字节")
+	if err := validateWebPassword(password); err != nil {
+		return err
 	}
 	host := strings.ToLower(strings.TrimSpace(env("ZLIB_HOST", "zlib.bz")))
 	if !validHost(host) {

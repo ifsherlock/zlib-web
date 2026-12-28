@@ -426,3 +426,21 @@ func TestOutsideFolderLink(t *testing.T) {
 		t.Fatal("越界创建了目录", err)
 	}
 }
+
+func TestValidateWebPassword(t *testing.T) {
+	for _, tc := range []struct {
+		size int
+		ok   bool
+	}{
+		{0, false},
+		{7, false},
+		{8, true},
+		{256, true},
+		{257, false},
+	} {
+		password := strings.Repeat("x", tc.size)
+		if err := validateWebPassword(password); (err == nil) != tc.ok {
+			t.Errorf("%d 字节：预期有效性为 %t，实际错误为 %v", tc.size, tc.ok, err)
+		}
+	}
+}
