@@ -45,6 +45,10 @@
       <symbol id="i-up" viewBox="0 0 24 24">
         <path d="M12 19V5m-5 5 5-5 5 5" />
       </symbol>
+      <symbol id="i-select" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" />
+        <path d="m8 12 2.7 2.7L16.5 9" />
+      </symbol>
       <symbol id="i-close" viewBox="0 0 24 24">
         <path d="m7 7 10 10M17 7 7 17" />
       </symbol>
@@ -82,7 +86,13 @@
         class="view"
         aria-labelledby="discover-heading"
       >
-        <h1 id="discover-heading">发现</h1>
+        <div class="section-bar title-bar">
+          <h1 id="discover-heading">发现</h1>
+          <button class="quiet select-books" id="discover-select" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-select" /></svg
+            >选择
+          </button>
+        </div>
         <form id="search-form" class="searchbar" role="search">
           <label class="search-field"
             ><svg class="icon"><use href="#i-search" /></svg
@@ -132,7 +142,13 @@
         aria-labelledby="saved-heading"
         hidden
       >
-        <h1 id="saved-heading">收藏</h1>
+        <div class="section-bar title-bar">
+          <h1 id="saved-heading">收藏</h1>
+          <button class="quiet select-books" id="saved-select" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-select" /></svg
+            >选择
+          </button>
+        </div>
         <div id="saved-results" class="results" aria-live="polite"></div>
         <button id="saved-more" class="load-more quiet" hidden>加载更多</button>
       </section>
@@ -181,6 +197,15 @@
         <button id="lock" class="quiet lock-button">锁定网页</button>
       </section>
     </main>
+    <div id="batch-bar" role="group" aria-label="批量操作" hidden>
+      <button type="button" id="select-all">全选</button>
+      <span id="selected-count" role="status"></span>
+      <button type="button" id="batch-download" class="primary" disabled>
+        <svg class="icon" aria-hidden="true"><use href="#i-download" /></svg
+        >批量下载
+      </button>
+      <button type="button" id="cancel-selection">取消</button>
+    </div>
     <main id="access" class="access" hidden>
       <form id="access-form" class="access-panel">
         <img src="/zhishi.svg" width="74" height="74" alt="" />

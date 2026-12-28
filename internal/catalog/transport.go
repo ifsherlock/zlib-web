@@ -26,6 +26,11 @@ var (
 	errLarge   = errors.New("服务器返回的协议数据过大")
 )
 
+// AccountBlocked reports conditions that would also prevent subsequent downloads.
+func AccountBlocked(err error) bool {
+	return errors.Is(err, errQuota) || errors.Is(err, errExpired)
+}
+
 func (c Client) endpoint(path string) string { return "https://" + c.Host + "/eapi" + path }
 
 func (c Client) request(ctx context.Context, s Session, target string, form url.Values) (*http.Response, error) {

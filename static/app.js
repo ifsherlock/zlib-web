@@ -114,6 +114,7 @@ $("lock").onclick = async () => {
 };
 function navigate() {
   if (!settings) return;
+  endSelection();
   const hash = location.hash.slice(1);
   currentView = ["discover", "saved", "downloads", "settings"].includes(hash)
     ? hash
@@ -158,8 +159,131 @@ function cover(book) {
   }
   return wrapper;
 }
+const lists = { discover: new Map(), saved: new Map() };
+let selection = null;
+
+function appendBooks(view, books) {
+  const entries = lists[view];
+  for (const book of books) {
+    const key = book.id + "/" + book.hash;
+    if (entries.has(key)) continue;
+    const card = bookCard(book);
+    entries.set(key, { book, card });
+    $(view + "-results").append(card);
+  }
+  $(view + "-select").hidden = ![...entries.values()].some(
+    ({ book }) => book.downloadable,
+  );
+  if (selection?.view === view) renderSelection();
+}
+
+function beginSelection() {
+  selection = { view: currentView, chosen: new Set(), busy: false };
+  document.body.classList.add("selecting");
+  $("batch-bar").hidden = false;
+  renderSelection();
+  $("select-all").focus({ preventScroll: true });
+}
+
+function endSelection() {
+  if (!selection) return;
+  for (const { card } of lists[selection.view].values()) {
+    card.removeAttribute("aria-pressed");
+    card.disabled = false;
+  }
+  selection = null;
+  document.body.classList.remove("selecting");
+  $("batch-bar").hidden = true;
+}
+
+function selectableBooks() {
+  return [...lists[selection.view].values()]
+    .map((entry) => entry.book)
+    .filter((book) => book.downloadable);
+}
+
+function renderSelection() {
+  const { view, chosen, busy } = selection;
+  for (const { card, book } of lists[view].values()) {
+    card.disabled = !book.downloadable || busy;
+    card.setAttribute("aria-pressed", chosen.has(book));
+  }
+  $("selected-count").textContent = "已选 " + chosen.size + " 本";
+  $("select-all").textContent =
+    chosen.size === selectableBooks().length ? "取消全选" : "全选";
+  $("batch-download").disabled = busy || !chosen.size;
+  $("select-all").disabled = $("cancel-selection").disabled = busy;
+}
+
+function clickBook(book) {
+  if (!selection) return showBook(book);
+  if (!book.downloadable || selection.busy) return;
+  const chosen = selection.chosen;
+  if (chosen.has(book)) chosen.delete(book);
+  else chosen.add(book);
+  renderSelection();
+}
+
+for (const toggle of all(".select-books")) toggle.onclick = beginSelection;
+$("select-all").onclick = () => {
+  const books = selectableBooks();
+  selection.chosen =
+    selection.chosen.size === books.length ? new Set() : new Set(books);
+  renderSelection();
+};
+$("cancel-selection").onclick = endSelection;
+document.addEventListener("keydown", (event) => {
+  if (
+    event.key === "Escape" &&
+    selection &&
+    !selection.busy &&
+    !document.querySelector("dialog[open]")
+  )
+    endSelection();
+});
+
+$("batch-download").onclick = async () => {
+  if (!selection || selection.busy || !selection.chosen.size) return;
+  if (!settings.loggedIn) return login();
+  const batch = selection;
+  const selected = selectableBooks().filter((book) => batch.chosen.has(book));
+  const books = selected
+    .slice(0, settings.batchLimit)
+    .map(({ id, hash, title }) => ({
+      id,
+      hash,
+      title: Array.from(title).slice(0, 160).join(""),
+    }));
+  batch.busy = true;
+  renderSelection();
+  try {
+    const result = await api("downloads/batch", "POST", { books });
+    // The server accepts an ordered prefix. Keep unqueued titles checked.
+    for (const book of selected.slice(0, result.accepted))
+      batch.chosen.delete(book);
+    const parts = [];
+    if (result.added) parts.push("已加入 " + result.added + " 本");
+    if (result.duplicates) parts.push(result.duplicates + " 本已在队列");
+    if (batch.chosen.size) {
+      if (!result.accepted) parts.push("队列已满");
+      parts.push(batch.chosen.size + " 本待提交");
+    } else {
+      if (batch === selection) endSelection();
+      parts.push("/" + result.folder);
+    }
+    toast(parts.join(" · "));
+    refreshTasks();
+  } catch (e) {
+    if (e.status === 403 && batch === selection) login();
+    else toast(message(e));
+  } finally {
+    batch.busy = false;
+    if (batch === selection) renderSelection();
+  }
+};
+
 function bookCard(book) {
-  const el = button("", () => showBook(book), "book-card");
+  const el = button("", () => clickBook(book), "book-card");
   el.append(
     cover(book),
     node("span", "book-title", book.title),
@@ -202,10 +326,20 @@ $("clear-search").onclick = () => {
 };
 for (const option of all("[data-kind]"))
   option.onclick = () => selectDiscovery({ kind: option.dataset.kind });
+function clearList(view) {
+  if (selection?.view === view) endSelection();
+  lists[view].clear();
+  $(view + "-select").hidden = true;
+  $(view + "-more").hidden = true;
+  const grid = $(view + "-results");
+  delete grid.dataset.request;
+  grid.replaceChildren();
+}
 async function loadBooks(view, page = 1) {
   const params = view === "discover" ? discovery : { kind: "saved" };
   const grid = $(view + "-results");
   const more = $(view + "-more");
+  if (page === 1) clearList(view);
   const request = String(++generation);
   grid.dataset.request = request;
   more.hidden = true;
@@ -223,7 +357,7 @@ async function loadBooks(view, page = 1) {
     );
     if (grid.dataset.request !== request) return;
     if (page === 1) grid.replaceChildren();
-    grid.append(...result.books.map(bookCard));
+    appendBooks(view, result.books);
     if (!grid.childElementCount)
       grid.append(empty(view === "saved" ? "暂无收藏" : "没有找到图书"));
     more.hidden = !result.more;
@@ -334,10 +468,12 @@ $("account-dialog").onclose = () => $("account-form").reset();
 function accountChanged(value) {
   applySettings(value);
   $("book-dialog").close();
-  $("discover-results").replaceChildren();
-  $("saved-results").replaceChildren();
-  if (currentView === "discover" || currentView === "saved")
-    loadBooks(currentView);
+  // Logging in from the batch bar must preserve the selection, even across pages.
+  for (const view of Object.keys(lists)) {
+    if (value.loggedIn && selection?.view === view) continue;
+    if (currentView === view) loadBooks(view);
+    else clearList(view);
+  }
 }
 onSubmit("account", async () => {
   const body = $("cookie").required

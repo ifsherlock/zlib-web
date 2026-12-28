@@ -50,6 +50,7 @@ func (a *app) routes(static fs.FS) http.Handler {
 	mux.HandleFunc("GET /api/books/{id}/{hash}", a.authorize(a.detail))
 	mux.HandleFunc("GET /api/downloads", a.authorize(a.listDownloads))
 	mux.HandleFunc("POST /api/downloads", a.authorize(a.startDownload))
+	mux.HandleFunc("POST /api/downloads/batch", a.authorize(a.startBatch))
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -120,7 +121,7 @@ func (a *app) update(edit func(*preferences)) error {
 
 func (a *app) settings(w http.ResponseWriter, _ *http.Request) {
 	prefs := a.current()
-	reply(w, 200, map[string]any{"folder": prefs.Folder, "loggedIn": prefs.ID != "", "host": a.host})
+	reply(w, 200, map[string]any{"folder": prefs.Folder, "loggedIn": prefs.ID != "", "host": a.host, "batchLimit": maxJobs})
 }
 
 func (a *app) changeFolder(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +257,15 @@ func (a *app) listDownloads(w http.ResponseWriter, _ *http.Request) {
 	reply(w, 200, a.queue.snapshot())
 }
 
+func (a *app) downloadSettings(w http.ResponseWriter) (preferences, bool) {
+	p := a.current()
+	if p.ID == "" {
+		problem(w, 403, errors.New("请先在设置中登录 Z-Library"))
+		return preferences{}, false
+	}
+	return p, true
+}
+
 func (a *app) startDownload(w http.ResponseWriter, r *http.Request) {
 	var input struct{ ID, Hash string }
 	if !decode(w, r, &input) {
@@ -265,9 +275,8 @@ func (a *app) startDownload(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, errors.New("图书编号无效"))
 		return
 	}
-	p := a.current()
-	if p.ID == "" {
-		problem(w, 403, errors.New("请先在设置中登录 Z-Library"))
+	p, ok := a.downloadSettings(w)
+	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
@@ -285,8 +294,34 @@ func (a *app) startDownload(w http.ResponseWriter, r *http.Request) {
 	reply(w, 202, task)
 }
 
+func (a *app) startBatch(w http.ResponseWriter, r *http.Request) {
+	p, ok := a.downloadSettings(w)
+	if !ok {
+		return
+	}
+	var input struct{ Books []bookRef }
+	if !decodeLimit(w, r, &input, 256<<10) {
+		return
+	}
+	if len(input.Books) == 0 || len(input.Books) > maxJobs {
+		problem(w, 400, errors.New("批量下载数量超出范围"))
+		return
+	}
+	for _, b := range input.Books {
+		if !catalog.ValidRef(b.ID, b.Hash) || len(b.Title) > 1024 {
+			problem(w, 400, errors.New("图书信息无效"))
+			return
+		}
+	}
+	reply(w, 202, a.queue.addBatch(input.Books, p.Folder, p.session()))
+}
+
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	return decodeLimit(w, r, target, 16<<10)
+}
+
+func decodeLimit(w http.ResponseWriter, r *http.Request, target any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if dec.Decode(target) != nil || !errors.Is(dec.Decode(new(any)), io.EOF) {
