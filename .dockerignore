@@ -1,0 +1,10 @@
+# Only send the Go module, production sources and embedded assets.
+**
+!go.mod
+!*.go
+!internal/catalog/*.go
+!static/**
+
+**/*_test.go
+**/.env*
+**/.git

@@ -1,0 +1,19 @@
+# Local credentials and runtime files
+.env
+.env.*
+!/.env.example
+/books/
+/data/
+/downloads/
+*.log
+
+# Go builds, tests and image exports
+/web
+/zhishi-web
+*.exe
+*.test
+/coverage.out
+/coverage.html
+/bin/
+/dist/
+/zlib-web-*.tar.gz

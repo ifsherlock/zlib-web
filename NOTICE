@@ -1,0 +1,55 @@
+Zhishi Web (芝士读书 Web)
+Based on qgming/zlib-app, https://github.com/qgming/zlib-app (MIT).
+Includes its icon and adapts the catalog and download behavior to the web.
+The original Android project's NOTICE follows for attribution. Its Android
+libraries and vendor SDK are not included in this distribution.
+
+芝士读书 (Zlib)
+Copyright (c) 2026 qgming
+
+This project is an independent, unofficial Android client. It is not
+affiliated with, endorsed by, or sponsored by Z-Library.
+
+Third-party software and references
+-----------------------------------
+
+1. heartleo/zlib
+   https://github.com/heartleo/zlib
+   MIT License. The EAPI request/response behavior, domain policy, download
+   redirect rules, ISBN normalization, and several UX decisions in this
+   project were derived from this CLI. See its LICENSE for the full text.
+
+2. compose-miuix-ui/miuix
+   https://github.com/compose-miuix-ui/miuix
+   Apache License 2.0. Used as the UI component library (Miuix 0.9.5-beta03).
+   Miuix is experimental; its APIs may change without notice.
+
+3. baroxyton/zlibrary-eapi-documentation
+   https://github.com/baroxyton/zlibrary-eapi-documentation
+   Referenced for endpoint documentation. No code is copied from it.
+
+4. Z-Library EAPI
+   The EAPI is not a public, stable, or officially authorized contract. This
+   project talks to it directly at the user's request and may stop working when
+   upstream changes fields, authentication, or domains.
+
+5. ITGSA SharedView Kit / SharedViewDemo
+   https://gitee.com/itgsa_sharedviewkit/SharedViewDemo
+   SharedView Kit 1.0.0.5 is included as the separate SDK binary supplied by
+   that repository at b449a426a340f1827d942592bddf0a416eae3ac4. The example
+   repository uses MIT; its NOTICE states that the independent SDK's license
+   follows its own release terms. Do not assume the example MIT license
+   covers the SDK binary. See app/libs/README.md and docs/ANIMATIONS.md for
+   provenance, checksum, integration details, and release-license status.
+   No example image assets are included.
+
+6. minglaiyo/zlibx
+   https://github.com/minglaiyo/zlibx
+   Referenced at a4c9f13cc7ec07b62c03e8b07a68d4d8044fc0e3 for documented
+   comment and booklist request/response shapes and a mirror-host catalogue.
+   No source code or visual assets are copied from it. Its redirects,
+   verification handling and WebView challenge solver are not used.
+
+No Z-Library name, logo, or other trademark is claimed by this project. The
+Chinese display name "芝士读书" and project name "Zlib" identify this
+independent client and do not claim any affiliation with Z-Library.
