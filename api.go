@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -22,17 +23,17 @@ import (
 const cookieName = "zhishi_access"
 
 type app struct {
-	source      bookSource
-	queue       *downloads
-	store       diskSettings
-	mu          sync.Mutex
-	prefs       preferences
-	host, token string
-	pass        [32]byte
+	sourceFor func(string) bookSource
+	queue     *downloads
+	store     diskSettings
+	mu        sync.Mutex
+	prefs     preferences
+	token     string
+	pass      [32]byte
 }
 
-func newApp(source bookSource, q *downloads, store diskSettings, prefs preferences, password, host string) *app {
-	return &app{source: source, queue: q, store: store, prefs: prefs, host: host, token: rand.Text(), pass: sha256.Sum256([]byte(password))}
+func newApp(sourceFor func(string) bookSource, q *downloads, store diskSettings, prefs preferences, password string) *app {
+	return &app{sourceFor: sourceFor, queue: q, store: store, prefs: prefs, token: rand.Text(), pass: sha256.Sum256([]byte(password))}
 }
 
 func (a *app) routes(static fs.FS) http.Handler {
@@ -43,14 +44,15 @@ func (a *app) routes(static fs.FS) http.Handler {
 	mux.HandleFunc("POST /api/access/logout", a.logoutAccess)
 	mux.HandleFunc("GET /api/settings", a.authorize(a.settings))
 	mux.HandleFunc("PUT /api/settings/folder", a.authorize(a.changeFolder))
+	mux.HandleFunc("PUT /api/settings/host", a.withHost(a.changeHost))
 	mux.HandleFunc("GET /api/folders", a.authorize(a.folders))
-	mux.HandleFunc("POST /api/account", a.authorize(a.loginAccount))
-	mux.HandleFunc("DELETE /api/account", a.authorize(a.logoutAccount))
-	mux.HandleFunc("GET /api/books", a.authorize(a.listBooks))
-	mux.HandleFunc("GET /api/books/{id}/{hash}", a.authorize(a.detail))
+	mux.HandleFunc("POST /api/account", a.withHost(a.loginAccount))
+	mux.HandleFunc("DELETE /api/account", a.withHost(a.logoutAccount))
+	mux.HandleFunc("GET /api/books", a.withHost(a.listBooks))
+	mux.HandleFunc("GET /api/books/{id}/{hash}", a.withHost(a.detail))
 	mux.HandleFunc("GET /api/downloads", a.authorize(a.listDownloads))
-	mux.HandleFunc("POST /api/downloads", a.authorize(a.startDownload))
-	mux.HandleFunc("POST /api/downloads/batch", a.authorize(a.startBatch))
+	mux.HandleFunc("POST /api/downloads", a.withHost(a.startDownload))
+	mux.HandleFunc("POST /api/downloads/batch", a.withHost(a.startBatch))
 	protected := http.NewCrossOriginProtection().Handler(mux)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -107,21 +109,74 @@ func (a *app) current() preferences {
 	return a.prefs
 }
 
-func (a *app) update(edit func(*preferences)) error {
+var errHostChanged = errors.New("服务域名已改变，请刷新页面")
+
+func (a *app) withHost(next func(http.ResponseWriter, *http.Request, preferences)) http.HandlerFunc {
+	return a.authorize(func(w http.ResponseWriter, r *http.Request) {
+		p := a.current()
+		// Never submit a password or cookie to a service selected in another tab.
+		expected := r.Header.Get("X-Book-Host")
+		if expected != p.Host && (expected != "" || r.URL.Path == "/api/account") {
+			problem(w, http.StatusConflict, errHostChanged)
+			return
+		}
+		next(w, r, p)
+	})
+}
+
+func (a *app) update(w http.ResponseWriter, expectedHost string, edit func(*preferences)) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	if expectedHost != "" && expectedHost != a.prefs.Host {
+		a.mu.Unlock()
+		problem(w, http.StatusConflict, errHostChanged)
+		return
+	}
 	updated := a.prefs
 	edit(&updated)
-	if err := a.store.save(updated); err != nil {
-		return errors.New("无法保存设置，请检查配置目录权限和剩余空间")
+	err := a.store.save(updated)
+	if err == nil {
+		a.prefs = updated
 	}
-	a.prefs = updated
-	return nil
+	a.mu.Unlock()
+	if err != nil {
+		problem(w, 500, errors.New("无法保存设置，请检查配置目录权限和剩余空间"))
+		return
+	}
+	a.replySettings(w, updated)
 }
 
 func (a *app) settings(w http.ResponseWriter, _ *http.Request) {
-	prefs := a.current()
-	reply(w, 200, map[string]any{"folder": prefs.Folder, "loggedIn": prefs.ID != "", "host": a.host, "batchLimit": maxJobs})
+	a.replySettings(w, a.current())
+}
+
+func (a *app) replySettings(w http.ResponseWriter, p preferences) {
+	reply(w, 200, map[string]any{
+		"folder": p.Folder, "loggedIn": p.session().ID != "", "batchLimit": maxJobs,
+		"host": p.Host, "hosts": a.store.hosts,
+	})
+}
+
+func (a *app) changeHost(w http.ResponseWriter, r *http.Request, p preferences) {
+	var input struct{ Host string }
+	if !decode(w, r, &input) {
+		return
+	}
+	if !slices.Contains(a.store.hosts, input.Host) {
+		problem(w, 400, errors.New("请选择列表中的服务域名"))
+		return
+	}
+	if input.Host == p.Host {
+		a.replySettings(w, p)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	page, err := a.sourceFor(input.Host).List(ctx, catalog.Session{}, "popular", "", "", "", 1)
+	if err != nil || len(page.Books) == 0 || ctx.Err() != nil {
+		problem(w, 422, errors.New("该域名暂不可用，请重试或选择其他域名"))
+		return
+	}
+	a.update(w, p.Host, func(updated *preferences) { updated.Host = input.Host })
 }
 
 func (a *app) changeFolder(w http.ResponseWriter, r *http.Request) {
@@ -144,11 +199,7 @@ func (a *app) changeFolder(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, errors.New("下载目录无法写入，请检查 NAS 权限"))
 		return
 	}
-	if err = a.update(func(p *preferences) { p.Folder = input.Folder }); err != nil {
-		problem(w, 500, err)
-		return
-	}
-	a.settings(w, r)
+	a.update(w, "", func(p *preferences) { p.Folder = input.Folder })
 }
 
 func (a *app) folders(w http.ResponseWriter, r *http.Request) {
@@ -188,40 +239,33 @@ func (a *app) folders(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, children)
 }
 
-func (a *app) loginAccount(w http.ResponseWriter, r *http.Request) {
+func (a *app) loginAccount(w http.ResponseWriter, r *http.Request, p preferences) {
 	var input struct{ Email, Password, Cookie string }
 	if !decode(w, r, &input) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	source := a.sourceFor(p.Host)
 	var account catalog.Session
 	var err error
 	if input.Cookie != "" {
-		account, err = a.source.ImportCookie(ctx, input.Cookie)
+		account, err = source.ImportCookie(ctx, input.Cookie)
 	} else {
-		account, err = a.source.Login(ctx, input.Email, input.Password)
+		account, err = source.Login(ctx, input.Email, input.Password)
 	}
 	if err != nil {
 		problem(w, 422, err)
 		return
 	}
-	if err := a.update(func(p *preferences) { p.ID, p.Key = account.ID, account.Key }); err != nil {
-		problem(w, 500, err)
-		return
-	}
-	a.settings(w, r)
+	a.update(w, p.Host, func(updated *preferences) { updated.setSession(account) })
 }
 
-func (a *app) logoutAccount(w http.ResponseWriter, r *http.Request) {
-	if err := a.update(func(p *preferences) { p.ID, p.Key = "", "" }); err != nil {
-		problem(w, 500, err)
-		return
-	}
-	a.settings(w, r)
+func (a *app) logoutAccount(w http.ResponseWriter, _ *http.Request, p preferences) {
+	a.update(w, p.Host, func(updated *preferences) { updated.setSession(catalog.Session{}) })
 }
 
-func (a *app) listBooks(w http.ResponseWriter, r *http.Request) {
+func (a *app) listBooks(w http.ResponseWriter, r *http.Request, p preferences) {
 	q := r.URL.Query()
 	kind := q.Get("kind")
 	if kind == "" {
@@ -234,7 +278,7 @@ func (a *app) listBooks(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	result, err := a.source.List(ctx, a.current().session(), kind, q.Get("q"), q.Get("language"), q.Get("extension"), page)
+	result, err := a.sourceFor(p.Host).List(ctx, p.session(), kind, q.Get("q"), q.Get("language"), q.Get("extension"), page)
 	if err != nil {
 		problem(w, 422, err)
 		return
@@ -242,10 +286,10 @@ func (a *app) listBooks(w http.ResponseWriter, r *http.Request) {
 	reply(w, 200, result)
 }
 
-func (a *app) detail(w http.ResponseWriter, r *http.Request) {
+func (a *app) detail(w http.ResponseWriter, r *http.Request, p preferences) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	book, err := a.source.Detail(ctx, a.current().session(), r.PathValue("id"), r.PathValue("hash"))
+	book, err := a.sourceFor(p.Host).Detail(ctx, p.session(), r.PathValue("id"), r.PathValue("hash"))
 	if err != nil {
 		problem(w, 422, err)
 		return
@@ -257,16 +301,16 @@ func (a *app) listDownloads(w http.ResponseWriter, _ *http.Request) {
 	reply(w, 200, a.queue.snapshot())
 }
 
-func (a *app) downloadSettings(w http.ResponseWriter) (preferences, bool) {
-	p := a.current()
-	if p.ID == "" {
+func (a *app) downloadSettings(w http.ResponseWriter, p preferences) (downloadSource, bool) {
+	account := p.session()
+	if account.ID == "" {
 		problem(w, 403, errors.New("请先在设置中登录 Z-Library"))
-		return preferences{}, false
+		return downloadSource{}, false
 	}
-	return p, true
+	return downloadSource{host: p.Host, source: a.sourceFor(p.Host), account: account}, true
 }
 
-func (a *app) startDownload(w http.ResponseWriter, r *http.Request) {
+func (a *app) startDownload(w http.ResponseWriter, r *http.Request, p preferences) {
 	var input struct{ ID, Hash string }
 	if !decode(w, r, &input) {
 		return
@@ -275,18 +319,18 @@ func (a *app) startDownload(w http.ResponseWriter, r *http.Request) {
 		problem(w, 400, errors.New("图书编号无效"))
 		return
 	}
-	p, ok := a.downloadSettings(w)
+	src, ok := a.downloadSettings(w, p)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	book, err := a.source.Detail(ctx, p.session(), input.ID, input.Hash)
+	book, err := src.source.Detail(ctx, src.account, input.ID, input.Hash)
 	if err != nil {
 		problem(w, 422, err)
 		return
 	}
-	task, err := a.queue.add(book, p.Folder, p.session())
+	task, err := a.queue.add(book, p.Folder, src)
 	if err != nil {
 		problem(w, 422, err)
 		return
@@ -294,8 +338,8 @@ func (a *app) startDownload(w http.ResponseWriter, r *http.Request) {
 	reply(w, 202, task)
 }
 
-func (a *app) startBatch(w http.ResponseWriter, r *http.Request) {
-	p, ok := a.downloadSettings(w)
+func (a *app) startBatch(w http.ResponseWriter, r *http.Request, p preferences) {
+	src, ok := a.downloadSettings(w, p)
 	if !ok {
 		return
 	}
@@ -313,7 +357,7 @@ func (a *app) startBatch(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	reply(w, 202, a.queue.addBatch(input.Books, p.Folder, p.session()))
+	reply(w, 202, a.queue.addBatch(input.Books, p.Folder, src))
 }
 
 func decode(w http.ResponseWriter, r *http.Request, target any) bool {

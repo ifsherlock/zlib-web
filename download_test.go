@@ -189,7 +189,7 @@ func TestStreamSurvivesBrowserDisconnect(t *testing.T) {
 	q := s.app.queue
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if len(q.items) != 1 || q.items[0].account != (catalog.Session{}) {
+	if len(q.items) != 1 || q.items[0].src != (downloadSource{}) {
 		t.Fatal("完成后未清除队列凭据")
 	}
 }
@@ -228,6 +228,10 @@ func TestIncompleteTransfers(t *testing.T) {
 	}
 }
 
+func (s *testSite) testDownloadSource() downloadSource {
+	return downloadSource{host: testHost, source: s.source, account: emailSession}
+}
+
 func TestChunkedTransferWithoutLength(t *testing.T) {
 	s := newSite(t)
 	s.serveFile(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -242,7 +246,7 @@ func TestChunkedTransferWithoutLength(t *testing.T) {
 			}
 		}
 	})
-	item := &queueItem{task: downloadTask{ID: "chunked", Book: exampleBook}, account: emailSession}
+	item := &queueItem{task: downloadTask{ID: "chunked", Book: exampleBook}, src: s.testDownloadSource()}
 	name, err := s.app.queue.save(t.Context(), item)
 	if err != nil || name != "测试书.epub" || item.task.Total != 0 || item.task.Bytes != 6 {
 		t.Fatal("分块下载失败", name, err)
@@ -257,7 +261,7 @@ func TestShortBodyWithCleanEOF(t *testing.T) {
 	s.source.file = func(context.Context, catalog.Session, string, string) (*http.Response, error) {
 		return &http.Response{StatusCode: 200, ContentLength: 10, Body: io.NopCloser(strings.NewReader("123"))}, nil
 	}
-	item := &queueItem{task: downloadTask{ID: "short", Book: exampleBook}, account: emailSession}
+	item := &queueItem{task: downloadTask{ID: "short", Book: exampleBook}, src: s.testDownloadSource()}
 	name, err := s.app.queue.save(t.Context(), item)
 	if err == nil || !strings.Contains(err.Error(), "未完整") || name != "" {
 		t.Fatal("接受了短文件", err)
@@ -272,7 +276,7 @@ func TestDownloadPathGuards(t *testing.T) {
 		called = true
 		return nil, errors.New("不应请求文件")
 	}
-	item := &queueItem{task: downloadTask{ID: "guard", Book: exampleBook}, account: emailSession}
+	item := &queueItem{task: downloadTask{ID: "guard", Book: exampleBook}, src: s.testDownloadSource()}
 	for _, folder := range []string{"..", "../outside", "/absolute", `..\other`, "missing"} {
 		item.task.Folder = folder
 		if name, err := s.app.queue.save(t.Context(), item); err == nil || name != "" || called {
@@ -314,10 +318,13 @@ func TestDownloadNames(t *testing.T) {
 }
 
 func TestQueueScopeAndOrder(t *testing.T) {
-	q := newSite(t).app.queue
-	add := func(folder string, s catalog.Session) downloadTask {
+	site := newSite(t)
+	q := site.app.queue
+	add := func(folder string, account catalog.Session) downloadTask {
 		t.Helper()
-		task, err := q.add(exampleBook, folder, s)
+		src := site.testDownloadSource()
+		src.account = account
+		task, err := q.add(exampleBook, folder, src)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -338,4 +345,44 @@ func TestQueueScopeAndOrder(t *testing.T) {
 	if q.next() != nil {
 		t.Fatal("重复取出正在进行的任务")
 	}
+}
+
+func TestQueueSourceSnapshotAndHostDeduplication(t *testing.T) {
+	s := newSite(t)
+	s.unlock(t)
+	q := s.app.queue
+	// Use identical references, folder and credentials. Only the host changes.
+	src := s.testDownloadSource()
+	s.serveFile(t, func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, "first mirror"); err != nil {
+			t.Error(err)
+		}
+	})
+	first, err := q.add(exampleBook, "", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs := []bookRef{{ID: exampleBook.ID, Hash: exampleBook.Hash, Title: "占位书名"}}
+	src.source = &mockSource{file: func(_ context.Context, account catalog.Session, id, hash string) (*http.Response, error) {
+		if account != emailSession || id != exampleBook.ID || hash != exampleBook.Hash {
+			return nil, errors.New("第二个书源收到错误的账号或图书引用")
+		}
+		return &http.Response{StatusCode: 200, ContentLength: -1, Body: io.NopCloser(strings.NewReader("second mirror"))}, nil
+	}}
+	if result := q.addBatch(refs, "", src); result != (batchResult{Duplicates: 1, Accepted: 1}) {
+		t.Fatal("同域名重新创建客户端后未去重", result)
+	}
+	src.host = "other.test"
+	if result := q.addBatch(refs, "", src); result != (batchResult{Added: 1, Accepted: 1}) {
+		t.Fatal("跨域名的相同图书被错误合并", result)
+	}
+	second, err := q.add(exampleBook, "", src)
+	if err != nil || second.ID == first.ID || len(q.snapshot()) != 2 {
+		t.Fatal("第二个域名的单本请求未复用批次任务", err)
+	}
+	s.runWorker(t)
+	a := s.waitTask(t, first.ID, "done")
+	b := s.waitTask(t, second.ID, "done")
+	checkContent(t, filepath.Join(s.books, a.File), []byte("first mirror"))
+	checkContent(t, filepath.Join(s.books, b.File), []byte("second mirror"))
 }

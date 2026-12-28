@@ -46,10 +46,18 @@ type batchResult struct {
 	Folder     string `json:"folder"`
 }
 
+// Capture the mirror and its credentials together at enqueue time. Only the
+// public downloadTask is included in snapshots sent to the browser.
+type downloadSource struct {
+	host    string
+	source  bookSource
+	account catalog.Session
+}
+
 type queueItem struct {
 	needsDetail bool
 	task        downloadTask
-	account     catalog.Session
+	src         downloadSource
 }
 
 type bookSource interface {
@@ -61,26 +69,25 @@ type bookSource interface {
 }
 
 type downloads struct {
-	mu     sync.Mutex
-	items  []*queueItem
-	wake   chan struct{}
-	root   *os.Root
-	source bookSource
+	mu    sync.Mutex
+	items []*queueItem
+	wake  chan struct{}
+	root  *os.Root
 }
 
-func newDownloads(root *os.Root, source bookSource) *downloads {
-	return &downloads{root: root, source: source, wake: make(chan struct{}, 1)}
+func newDownloads(root *os.Root) *downloads {
+	return &downloads{root: root, wake: make(chan struct{}, 1)}
 }
 
 var errUnavailable = errors.New("这本书暂不可下载")
 
-func (d *downloads) add(book catalog.Book, folder string, session catalog.Session) (downloadTask, error) {
+func (d *downloads) add(book catalog.Book, folder string, src downloadSource) (downloadTask, error) {
 	if !book.Downloadable {
 		return downloadTask{}, errUnavailable
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	task, _ := d.enqueueLocked(book, folder, session, false)
+	task, _ := d.enqueueLocked(book, folder, src, false)
 	if task.ID == "" {
 		return downloadTask{}, errors.New("下载队列已满，请稍后再试")
 	}
@@ -89,7 +96,7 @@ func (d *downloads) add(book catalog.Book, folder string, session catalog.Sessio
 
 // A single lock gives every submission a contiguous prefix, even if another
 // browser submits the same selection while the worker is running.
-func (d *downloads) addBatch(refs []bookRef, folder string, session catalog.Session) batchResult {
+func (d *downloads) addBatch(refs []bookRef, folder string, src downloadSource) batchResult {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	result := batchResult{Folder: folder}
@@ -98,7 +105,7 @@ func (d *downloads) addBatch(refs []bookRef, folder string, session catalog.Sess
 		if title == "" {
 			title = "图书 " + ref.ID
 		}
-		task, added := d.enqueueLocked(catalog.Book{ID: ref.ID, Hash: ref.Hash, Title: title}, folder, session, true)
+		task, added := d.enqueueLocked(catalog.Book{ID: ref.ID, Hash: ref.Hash, Title: title}, folder, src, true)
 		if task.ID == "" {
 			break
 		}
@@ -113,9 +120,10 @@ func (d *downloads) addBatch(refs []bookRef, folder string, session catalog.Sess
 }
 
 // An existing task is returned for duplicates. An empty task indicates a full queue.
-func (d *downloads) enqueueLocked(book catalog.Book, folder string, session catalog.Session, needsDetail bool) (downloadTask, bool) {
+func (d *downloads) enqueueLocked(book catalog.Book, folder string, src downloadSource, needsDetail bool) (downloadTask, bool) {
 	for _, e := range d.items {
-		if e.task.Book.ID == book.ID && e.task.Book.Hash == book.Hash && e.task.Folder == folder && e.account.ID == session.ID && active(e.task.Status) {
+		if active(e.task.Status) && e.src.host == src.host && e.src.account.ID == src.account.ID &&
+			e.task.Folder == folder && e.task.Book.ID == book.ID && e.task.Book.Hash == book.Hash {
 			return e.task, false
 		}
 	}
@@ -133,7 +141,7 @@ func (d *downloads) enqueueLocked(book catalog.Book, folder string, session cata
 		d.items = append(d.items[:index], d.items[index+1:]...)
 	}
 	task := downloadTask{ID: rand.Text(), Book: queueBook(book), Folder: folder, Status: "queued"}
-	d.items = append(d.items, &queueItem{task: task, account: session, needsDetail: needsDetail})
+	d.items = append(d.items, &queueItem{task: task, src: src, needsDetail: needsDetail})
 	select {
 	case d.wake <- struct{}{}:
 	default:
@@ -193,8 +201,8 @@ func (d *downloads) run(ctx context.Context) {
 func (d *downloads) finish(e *queueItem, name string, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	session := e.account
-	e.account = catalog.Session{}
+	src := e.src
+	e.src = downloadSource{}
 	if err == nil {
 		e.task.Status, e.task.File = "done", name
 		return
@@ -203,11 +211,11 @@ func (d *downloads) finish(e *queueItem, name string, err error) {
 	if !catalog.AccountBlocked(err) {
 		return
 	}
-	// A spent quota or expired login applies to all jobs in this session.
+	// A quota or login failure only blocks this exact session on this mirror.
 	for _, pending := range d.items {
-		if pending.task.Status == "queued" && pending.account == session {
+		if pending.task.Status == "queued" && pending.src.host == src.host && pending.src.account == src.account {
 			pending.task.Status, pending.task.Error = "failed", err.Error()
-			pending.account = catalog.Session{}
+			pending.src = downloadSource{}
 		}
 	}
 }
@@ -215,7 +223,7 @@ func (d *downloads) finish(e *queueItem, name string, err error) {
 func (d *downloads) process(ctx context.Context, e *queueItem) (string, error) {
 	if e.needsDetail {
 		// Never use the browser's display title as a file name.
-		book, err := d.source.Detail(ctx, e.account, e.task.Book.ID, e.task.Book.Hash)
+		book, err := e.src.source.Detail(ctx, e.src.account, e.task.Book.ID, e.task.Book.Hash)
 		if err != nil {
 			return "", err
 		}
@@ -254,7 +262,7 @@ func (d *downloads) save(ctx context.Context, e *queueItem) (string, error) {
 		}
 	}()
 
-	res, err := d.source.File(ctx, e.account, e.task.Book.ID, e.task.Book.Hash)
+	res, err := e.src.source.File(ctx, e.src.account, e.task.Book.ID, e.task.Book.Hash)
 	if err != nil {
 		return "", err
 	}

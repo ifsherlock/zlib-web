@@ -41,11 +41,14 @@ function empty(message, label, action) {
 async function api(path, method = "GET", body) {
   const res = await fetch("/api/" + path, {
     method,
-    headers: body && { "Content-Type": "application/json" },
+    headers: {
+      ...(body && { "Content-Type": "application/json" }),
+      ...(settings && { "X-Book-Host": settings.host }),
+    },
     body: JSON.stringify(body),
   });
   if (res.status === 204) return;
-  if (res.status === 401 && settings) location.reload();
+  if (settings && [401, 409].includes(res.status)) location.reload();
   if (!res.headers.get("Content-Type")?.includes("application/json"))
     throw new Error("服务异常，请稍后重试");
   const result = await res.json();
@@ -79,8 +82,22 @@ function onSubmit(name, action) {
     }
   };
 }
-function applySettings(value) {
+function applySettings(value, accountChanged = false) {
+  const hostChanged = settings && settings.host !== value.host;
   settings = value;
+  if (hostChanged) {
+    $("account-dialog").close();
+    $("host-dialog").close();
+  }
+  if (hostChanged || accountChanged) {
+    $("book-dialog").close();
+    for (const view of Object.keys(lists)) {
+      // Preserve a batch when logging in, but never carry it to another host.
+      if (!hostChanged && value.loggedIn && selection?.view === view) continue;
+      if (currentView === view) loadBooks(view);
+      else clearList(view);
+    }
+  }
   $("current-folder").textContent = "/" + settings.folder;
   $("mirror").textContent = settings.host;
   $("account-label").textContent = settings.loggedIn ? "已登录" : "未登录";
@@ -131,10 +148,14 @@ function navigate() {
     loadBooks("discover");
   if (currentView === "saved") loadBooks("saved");
   if (currentView === "downloads") refreshTasks();
-  if (currentView === "settings")
+  if (currentView === "settings") {
+    const previous = settings;
     api("settings")
-      .then(applySettings)
+      .then((value) => {
+        if (settings === previous) applySettings(value);
+      })
       .catch((e) => toast(message(e)));
+  }
 }
 window.addEventListener("hashchange", navigate);
 for (const close of all(".close"))
@@ -450,6 +471,7 @@ async function showBook(summary) {
 }
 
 function login() {
+  $("account-host").textContent = settings.host;
   $("account-error").textContent = "";
   $("account-dialog").showModal();
 }
@@ -465,21 +487,11 @@ function loginMode(cookie) {
 $("mode-password").onclick = () => loginMode(false);
 $("mode-cookie").onclick = () => loginMode(true);
 $("account-dialog").onclose = () => $("account-form").reset();
-function accountChanged(value) {
-  applySettings(value);
-  $("book-dialog").close();
-  // Logging in from the batch bar must preserve the selection, even across pages.
-  for (const view of Object.keys(lists)) {
-    if (value.loggedIn && selection?.view === view) continue;
-    if (currentView === view) loadBooks(view);
-    else clearList(view);
-  }
-}
 onSubmit("account", async () => {
   const body = $("cookie").required
     ? { cookie: $("cookie").value.trim() }
     : { email: $("email").value.trim(), password: $("account-password").value };
-  accountChanged(await api("account", "POST", body));
+  applySettings(await api("account", "POST", body), true);
   $("account-dialog").close();
   toast("已登录");
 });
@@ -487,11 +499,55 @@ $("account-action").onclick = async () => {
   if (!settings.loggedIn) return login();
   if (!confirm("退出 Z-Library 账号？")) return;
   try {
-    accountChanged(await api("account", "DELETE"));
+    applySettings(await api("account", "DELETE"), true);
   } catch (e) {
     toast(message(e));
   }
 };
+
+const hostDialog = $("host-dialog");
+const hostList = $("host-list");
+const hostClose = hostDialog.querySelector(".close");
+
+$("pick-host").onclick = () => {
+  $("host-error").textContent = "";
+  hostList.replaceChildren();
+  for (const host of settings.hosts) {
+    const row = button(host, () => switchHost(host, row), "host-row");
+    if (host === settings.host) {
+      row.setAttribute("aria-current", "true");
+      row.append(icon("select"));
+    }
+    hostList.append(row);
+  }
+  hostDialog.showModal();
+  hostList.querySelector("[aria-current]").focus();
+};
+
+hostDialog.oncancel = (event) => {
+  if (hostClose.disabled) event.preventDefault();
+};
+
+async function switchHost(host, row) {
+  if (host === settings.host) return hostDialog.close();
+  const status = node("span", "host-status", "检测中…");
+  status.setAttribute("role", "status");
+  row.append(status);
+  $("host-error").textContent = "";
+  hostClose.disabled = true;
+  for (const item of hostList.children) item.disabled = true;
+  try {
+    applySettings(await api("settings/host", "PUT", { host }));
+    toast("已切换至 " + host);
+  } catch (e) {
+    $("host-error").textContent = message(e);
+  } finally {
+    status.remove();
+    hostClose.disabled = false;
+    for (const item of hostList.children) item.disabled = false;
+    if (hostDialog.open) row.focus();
+  }
+}
 
 function folderRow(label, path, parent = false) {
   const row = button("", () => listFolders(path), "folder-row");

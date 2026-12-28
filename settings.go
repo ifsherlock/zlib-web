@@ -9,44 +9,82 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"zhishi/web/internal/catalog"
 )
 
+// Only this disk representation is serialized, inside the encrypted settings.
+type savedSession struct{ ID, Key string }
+
 type preferences struct {
-	Folder string
-	ID     string
-	Key    string
+	Folder   string
+	Host     string
+	Accounts map[string]savedSession
 }
 
-func (p preferences) session() catalog.Session { return catalog.Session{ID: p.ID, Key: p.Key} }
+func (p preferences) session() catalog.Session {
+	s := p.Accounts[p.Host]
+	return catalog.Session{ID: s.ID, Key: s.Key}
+}
+
+// Published preferences are immutable, including for in-flight requests.
+func (p *preferences) setSession(s catalog.Session) {
+	p.Accounts = maps.Clone(p.Accounts)
+	if s == (catalog.Session{}) {
+		delete(p.Accounts, p.Host)
+		return
+	}
+	if p.Accounts == nil {
+		p.Accounts = make(map[string]savedSession)
+	}
+	p.Accounts[p.Host] = savedSession{ID: s.ID, Key: s.Key}
+}
 
 type diskSettings struct {
 	folder string
 	box    cipher.AEAD
+	hosts  []string
 }
 
-func settingsStore(folder, password string) (diskSettings, error) {
+const defaultBookHost = "zlib.bz"
+
+// Keep the deployment host first. It also anchors the original settings key.
+func serviceHosts(defaultHost string) []string {
+	hosts := []string{defaultHost}
+	for _, host := range []string{
+		defaultBookHost, "librella.tw", "lexlib.tw", "lexlib.fi", "bookabooki.fi",
+		"librella.fi", "bookabooki.tw", "z-lib.by", "z-library.ec",
+	} {
+		if host != defaultHost {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
+}
+
+func settingsStore(folder, password, defaultHost string) (diskSettings, error) {
 	if err := os.MkdirAll(folder, 0700); err != nil {
 		return diskSettings{}, err
 	}
-	key := sha256.Sum256([]byte("zhishi-web settings v1\x00" + password))
+	key := sha256.Sum256([]byte("zhishi-web settings v1\x00" + password + "\x00" + defaultHost))
 	block, err := aes.NewCipher(key[:])
 	if err != nil {
 		return diskSettings{}, err
 	}
 	box, err := cipher.NewGCMWithRandomNonce(block)
-	return diskSettings{folder, box}, err
+	return diskSettings{folder, box, serviceHosts(defaultHost)}, err
 }
 
 func (s diskSettings) load() (preferences, error) {
 	b, err := os.ReadFile(filepath.Join(s.folder, "settings.bin"))
 	if errors.Is(err, fs.ErrNotExist) {
-		return preferences{}, nil
+		return preferences{Host: s.hosts[0]}, nil
 	}
 	if err != nil {
 		return preferences{}, err
@@ -55,11 +93,23 @@ func (s diskSettings) load() (preferences, error) {
 	if err != nil {
 		return preferences{}, errors.New("无法读取已保存的设置，请检查 WEB_PASSWORD 或 ZLIB_HOST 是否变化")
 	}
-	var current preferences
+	var current struct {
+		preferences
+		ID, Key string // Versions with a fixed host stored one session at the top level.
+	}
 	if err = json.Unmarshal(plain, &current); err != nil {
 		return preferences{}, errors.New("设置文件已损坏")
 	}
-	return current, nil
+	if current.Host == "" {
+		current.Host = s.hosts[0]
+		if current.ID != "" && current.Key != "" {
+			current.setSession(catalog.Session{ID: current.ID, Key: current.Key})
+		}
+	}
+	if !slices.Contains(s.hosts, current.Host) {
+		return preferences{}, errors.New("已保存的服务域名不在允许列表中")
+	}
+	return current.preferences, nil
 }
 
 func (s diskSettings) save(current preferences) error {

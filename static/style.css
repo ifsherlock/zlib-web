@@ -443,12 +443,14 @@ select {
   font-size: 16px;
   font-weight: 670;
 }
-.setting p {
+.setting p,
+#account-host {
   margin-top: 5px;
   color: var(--muted);
   font-size: 13px;
 }
 .file-path,
+#account-host,
 .task-meta {
   overflow-wrap: anywhere;
 }
@@ -605,7 +607,8 @@ dialog::backdrop {
   display: block;
   margin: 12px 0 5px;
 }
-.folder-browser {
+.folder-browser,
+#host-list {
   border: 1px solid var(--line);
   border-radius: 11px;
   overflow: auto;
@@ -615,7 +618,8 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
 }
-.folder-row {
+.folder-row,
+.host-row {
   display: flex;
   align-items: center;
   gap: 9px;
@@ -627,10 +631,12 @@ dialog::backdrop {
   color: var(--ink);
   overflow-wrap: anywhere;
 }
-.folder-row + .folder-row {
+.folder-row + .folder-row,
+.host-row + .host-row {
   border-top: 1px solid var(--line);
 }
-.folder-row:hover {
+.folder-row:hover,
+.host-row:enabled:hover {
   background: var(--soft);
 }
 .folder-row .icon:first-child {
@@ -938,7 +944,29 @@ dialog::backdrop {
 .setting button {
   flex-shrink: 0;
 }
-#mirror {
-  overflow-wrap: anywhere;
-  text-align: right;
+#host-dialog {
+  max-width: 420px;
+}
+#host-list {
+  max-height: 56dvh;
+}
+.host-row {
+  min-height: 48px;
+  justify-content: space-between;
+}
+.host-row:focus-visible {
+  outline-offset: -3px;
+}
+.host-row[aria-current] {
+  color: var(--accent-text);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+}
+.host-row:has(.host-status) {
+  opacity: 1;
+}
+.host-status {
+  font-size: 13px;
+  flex-shrink: 0;
+  color: var(--accent-text);
 }

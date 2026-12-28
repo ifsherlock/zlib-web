@@ -190,8 +190,11 @@
             <button id="account-action" class="quiet">登录</button>
           </div>
           <div class="setting">
-            <h2>服务域名</h2>
-            <span id="mirror"></span>
+            <div>
+              <h2>服务域名</h2>
+              <p id="mirror"></p>
+            </div>
+            <button id="pick-host" class="quiet" aria-haspopup="dialog">切换</button>
           </div>
         </div>
         <button id="lock" class="quiet lock-button">锁定网页</button>
@@ -253,9 +256,22 @@
         </div>
       </form>
     </dialog>
+    <dialog id="host-dialog" aria-labelledby="host-heading">
+      <div class="dialog-top">
+        <h2 id="host-heading">服务域名</h2>
+        <button class="icon-button close" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close" /></svg>
+        </button>
+      </div>
+      <div id="host-list"></div>
+      <p id="host-error" class="form-error" role="alert"></p>
+    </dialog>
     <dialog id="account-dialog" aria-labelledby="account-heading">
       <div class="dialog-top">
-        <h2 id="account-heading">Z-Library 登录</h2>
+        <div>
+          <h2 id="account-heading">Z-Library 登录</h2>
+          <p id="account-host"></p>
+        </div>
         <button class="icon-button close" type="button" aria-label="关闭">
           <svg class="icon"><use href="#i-close" /></svg>
         </button>

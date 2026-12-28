@@ -68,7 +68,7 @@ func run() error {
 	if err := validateWebPassword(password); err != nil {
 		return err
 	}
-	host := strings.ToLower(strings.TrimSpace(env("ZLIB_HOST", "zlib.bz")))
+	host := strings.ToLower(strings.TrimSpace(env("ZLIB_HOST", defaultBookHost)))
 	if !validHost(host) {
 		return errors.New("ZLIB_HOST 须填写受信任的 HTTPS 镜像域名，不带协议、路径和端口")
 	}
@@ -81,7 +81,7 @@ func run() error {
 	if err = writable(root); err != nil {
 		return fmt.Errorf("下载根目录无法写入: %w", err)
 	}
-	store, err := settingsStore(env("DATA_DIR", "./data"), password+"\x00"+host)
+	store, err := settingsStore(env("DATA_DIR", "./data"), password, host)
 	if err != nil {
 		return fmt.Errorf("初始化配置目录: %w", err)
 	}
@@ -96,9 +96,12 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	source := catalog.Client{Host: host, HTTP: outboundClient()}
-	queue := newDownloads(root, source)
-	app := newApp(source, queue, store, prefs, password, host)
+	client := outboundClient()
+	sourceFor := func(host string) bookSource {
+		return catalog.Client{Host: host, HTTP: client}
+	}
+	queue := newDownloads(root)
+	app := newApp(sourceFor, queue, store, prefs, password)
 	server := &http.Server{Addr: env("LISTEN_ADDR", ":8080"), Handler: app.routes(static), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 55 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -3,6 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -12,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -112,7 +116,7 @@ func (s *testSite) start(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	store, err := settingsStore(s.data, accessPassword+"\x00"+testHost)
+	store, err := settingsStore(s.data, accessPassword, testHost)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +128,7 @@ func (s *testSite) start(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.app = newApp(s.source, newDownloads(root, s.source), store, prefs, accessPassword, testHost)
+	s.app = newApp(func(string) bookSource { return s.source }, newDownloads(root), store, prefs, accessPassword)
 	s.handler = s.app.routes(static)
 }
 
@@ -132,6 +136,7 @@ func (s *testSite) call(t *testing.T, method, path, body string, status int) *ht
 	t.Helper()
 	req := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Book-Host", s.app.current().Host)
 	if s.access != nil {
 		req.AddCookie(s.access)
 	}
@@ -311,8 +316,8 @@ func TestSettingsPersistence(t *testing.T) {
 			t.Fatal("配置包含明文")
 		}
 	}
-	for _, key := range []string{"different-password\x00" + testHost, accessPassword + "\x00different.test"} {
-		other, err := settingsStore(s.data, key)
+	for _, key := range [][2]string{{"different-password", testHost}, {accessPassword, "different.test"}} {
+		other, err := settingsStore(s.data, key[0], key[1])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -333,7 +338,7 @@ func TestSettingsPersistence(t *testing.T) {
 	}
 	s.call(t, "DELETE", "/api/account", "", 200)
 	prefs, err := s.app.store.load()
-	if err != nil || prefs != (preferences{Folder: "中文/新书"}) {
+	if err != nil || prefs.Folder != "中文/新书" || prefs.Host != testHost || len(prefs.Accounts) != 0 {
 		t.Fatal("退出后会话未清除或目录丢失", err)
 	}
 	s.call(t, "POST", "/api/downloads", downloadBody, 403)
@@ -353,7 +358,7 @@ func TestFailedSavePreservesPreferences(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.call(t, "POST", "/api/account", accountBody, 500)
-	if s.app.current() != (preferences{}) {
+	if !reflect.DeepEqual(s.app.current(), preferences{Host: testHost}) {
 		t.Fatal("保存失败仍更新了内存设置")
 	}
 	if entries, err := os.ReadDir(s.data); err != nil || len(entries) != 1 {
@@ -388,7 +393,7 @@ func TestFolderScope(t *testing.T) {
 		s.call(t, "GET", "/api/folders?folder="+url.QueryEscape(folder), "", 400)
 	}
 	prefs, err := s.app.store.load()
-	if err != nil || prefs.Folder != "中文/图书" || prefs != s.app.current() {
+	if err != nil || prefs.Folder != "中文/图书" || !reflect.DeepEqual(prefs, s.app.current()) {
 		t.Fatal("非法目录改变了配置", err)
 	}
 	s.call(t, "PUT", "/api/settings/folder", `{"folder":""}`, 200)
@@ -442,5 +447,86 @@ func TestValidateWebPassword(t *testing.T) {
 		if err := validateWebPassword(password); (err == nil) != tc.ok {
 			t.Errorf("%d 字节：预期有效性为 %t，实际错误为 %v", tc.size, tc.ok, err)
 		}
+	}
+}
+
+func TestLegacyHostSettings(t *testing.T) {
+	s := newSite(t)
+	// Encrypt the old JSON with the deployed key derivation, independent of the new store.
+	key := sha256.Sum256([]byte("zhishi-web settings v1\x00" + accessPassword + "\x00" + testHost))
+	block, err := aes.NewCipher(key[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	box, err := cipher.NewGCMWithRandomNonce(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := json.Marshal(map[string]string{"ID": emailSession.ID, "Key": emailSession.Key, "Folder": "original"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.data, "settings.bin")
+	blob := box.Seal(nil, nil, plain, nil)
+	if err := os.WriteFile(path, blob, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.start(t)
+	s.unlock(t)
+	checkHostSettings(t, s.call(t, "GET", "/api/settings", "", 200), testHost, "original", true)
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, blob) {
+		t.Fatal("读取旧设置不应覆盖原文件")
+	}
+	traceHostRequests(t, s)
+	s.call(t, "PUT", switchHostPath, otherHostBody, 200)
+	s.start(t)
+	s.unlock(t)
+	traceHostRequests(t, s)
+	s.call(t, "PUT", switchHostPath, "{\"host\":\""+testHost+"\"}", 200)
+	if p := s.app.current(); p.Folder != "original" || p.session() != emailSession {
+		t.Fatal("切换后旧账号或目录丢失")
+	}
+}
+
+type delayedLogin struct {
+	*mockSource
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *delayedLogin) Login(ctx context.Context, email, password string) (catalog.Session, error) {
+	close(s.started)
+	select {
+	case <-s.release:
+		return s.mockSource.Login(ctx, email, password)
+	case <-ctx.Done():
+		return catalog.Session{}, ctx.Err()
+	}
+}
+
+func TestHostChangeDuringLogin(t *testing.T) {
+	s := newSite(t)
+	s.unlock(t)
+	s.source.list = func(catalog.Session, string, string, string, string, int) (catalog.Page, error) {
+		return catalog.Page{Books: []catalog.Book{exampleBook}}, nil
+	}
+	login := &delayedLogin{s.source, make(chan struct{}), make(chan struct{})}
+	s.app.sourceFor = func(string) bookSource { return login }
+	req := httptest.NewRequestWithContext(t.Context(), "POST", "/api/account", strings.NewReader(accountBody))
+	req.Header.Set("X-Book-Host", testHost)
+	req.AddCookie(s.access)
+	rec := httptest.NewRecorder()
+	done := make(chan struct{})
+	go func() { defer close(done); s.handler.ServeHTTP(rec, req) }()
+	select {
+	case <-login.started:
+	case <-done:
+		t.Fatal("登录请求未到达书源")
+	}
+	s.call(t, "PUT", switchHostPath, otherHostBody, 200)
+	close(login.release)
+	<-done
+	if rec.Code != 409 || len(s.app.current().Accounts) != 0 {
+		t.Fatal("旧域名的登录写入了新域名")
 	}
 }

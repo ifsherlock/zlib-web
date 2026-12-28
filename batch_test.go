@@ -177,8 +177,7 @@ func (m *batchTestSource) File(ctx context.Context, s catalog.Session, id, hash 
 func TestBatchWorkerContinuesAfterUnavailableBook(t *testing.T) {
 	s := newBatchSite(t)
 	source := &batchTestSource{mockSource: s.source, queue: s.app.queue}
-	s.app.source = source
-	s.app.queue.source = source
+	s.app.sourceFor = func(string) bookSource { return source }
 	payload := []byte("PK\x03\x04batch-test")
 	s.serveFile(t, func(w http.ResponseWriter, _ *http.Request) {
 		// No filename in the headers or /file URL: the detail title must be used.
@@ -195,6 +194,8 @@ func TestBatchWorkerContinuesAfterUnavailableBook(t *testing.T) {
 	if jobs[0].Book.Title != "占位书名" {
 		t.Fatal("排队时未保留展示标题")
 	}
+	// A later change of source must not redirect queued detail or file requests.
+	s.app.sourceFor = func(string) bookSource { return &mockSource{} }
 	s.call(t, "PUT", "/api/settings/folder", `{"folder":"new"}`, 200)
 	s.runWorker(t)
 	failed := s.waitTask(t, jobs[1].ID, "failed")
@@ -223,23 +224,39 @@ func TestBatchQuotaStopsOnlyMatchingSession(t *testing.T) {
 	s := newBatchSite(t)
 	checkBatchReply(t, s, batchTestBody(batchTest17, batchTest18), 2, 0, 2)
 	q := s.app.queue
-	other, err := q.add(exampleBook, "original", importedSession)
-	if err != nil {
-		t.Fatal(err)
+	add := func(folder string, src downloadSource) downloadTask {
+		t.Helper()
+		task, err := q.add(exampleBook, folder, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
 	}
+	// The same session on the same mirror remains blocked across folders and clients.
+	add("another-folder", downloadSource{host: testHost, source: &mockSource{}, account: emailSession})
+	otherAccount := add("original", downloadSource{host: testHost, source: s.source, account: importedSession})
+	otherHost := add("original", downloadSource{host: "other.test", source: s.source, account: emailSession})
+	renewed := catalog.Session{ID: emailSession.ID, Key: "new-session"}
+	newLogin := add("renewed", downloadSource{host: testHost, source: s.source, account: renewed})
+	unaffected := []downloadTask{newLogin, otherHost, otherAccount}
 	client := catalog.Client{Host: testHost, HTTP: &http.Client{Transport: quotaTransport{}}}
-	_, err = client.Detail(t.Context(), emailSession, "17", "aB3")
+	_, err := client.Detail(t.Context(), emailSession, "17", "aB3")
 	if !catalog.AccountBlocked(err) {
 		t.Fatal("未识别下载额度错误", err)
 	}
 	q.finish(q.next(), "", err)
 	tasks := q.snapshot()
-	if tasks[0].ID != other.ID || tasks[0].Status != "queued" {
-		t.Fatal("其他账号的任务受到影响")
+	if len(tasks) != len(unaffected)+3 || !slices.Equal(tasks[:len(unaffected)], unaffected) {
+		t.Fatal("额度错误影响了其他域名、账号或新会话")
 	}
-	for _, task := range tasks[1:] {
+	for _, task := range tasks[len(unaffected):] {
 		if task.Status != "failed" || task.Error != err.Error() {
 			t.Fatal("应停止额度不足的账号队列并显示原因")
+		}
+	}
+	for _, item := range q.items {
+		if item.task.Status == "failed" && item.src != (downloadSource{}) {
+			t.Fatal("失败任务仍持有书源或会话")
 		}
 	}
 }
