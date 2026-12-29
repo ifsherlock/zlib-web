@@ -263,9 +263,21 @@ document.addEventListener("keydown", (event) => {
     endSelection();
 });
 
-$("batch-download").onclick = async () => {
+$("batch-download").onclick = () => {
   if (!selection || selection.busy || !selection.chosen.size) return;
   if (!settings.loggedIn) return login();
+  if (!phone) return submitBatch(false);
+  const dialog = $("destination-dialog");
+  $("destination-heading").textContent = "下载 " + selection.chosen.size + " 本";
+  dialog.showModal();
+  dialog.onclose = () => {
+    if (dialog.returnValue && selection)
+      submitBatch(dialog.returnValue === "phone");
+    dialog.returnValue = "";
+  };
+};
+
+async function submitBatch(local) {
   const batch = selection;
   const selected = selectableBooks().filter((book) => batch.chosen.has(book));
   const books = selected
@@ -278,7 +290,10 @@ $("batch-download").onclick = async () => {
   batch.busy = true;
   renderSelection();
   try {
-    const result = await api("downloads/batch", "POST", { books });
+    const result = local
+      ? await sendToPhone(books)
+      : await api("downloads/batch", "POST", { books });
+    if (!result) return;
     // The server accepts an ordered prefix. Keep unqueued titles checked.
     for (const book of selected.slice(0, result.accepted))
       batch.chosen.delete(book);
@@ -290,10 +305,10 @@ $("batch-download").onclick = async () => {
       parts.push(batch.chosen.size + " 本待提交");
     } else {
       if (batch === selection) endSelection();
-      parts.push("/" + result.folder);
+      parts.push(local ? "手机" : "/" + result.folder);
     }
     toast(parts.join(" · "));
-    refreshTasks();
+    if (!local) refreshTasks();
   } catch (e) {
     if (e.status === 403 && batch === selection) login();
     else toast(message(e));
@@ -301,7 +316,7 @@ $("batch-download").onclick = async () => {
     batch.busy = false;
     if (batch === selection) renderSelection();
   }
-};
+}
 
 function bookCard(book) {
   const el = button("", () => clickBook(book), "book-card");
@@ -443,27 +458,41 @@ async function showBook(summary) {
       grid.after(
         node("p", "book-description", plainDescription(book.description)),
       );
-    const download = button(
-      !settings.loggedIn ? "登录" : book.downloadable ? "下载" : "暂不可下载",
-      async () => {
-        if (!settings.loggedIn) return login();
-        download.disabled = true;
+    if (!settings.loggedIn) {
+      actions.replaceChildren(button("登录", login, "primary"));
+    } else if (!book.downloadable) {
+      const disabled = button("暂不可下载", null, "primary");
+      disabled.disabled = true;
+      actions.replaceChildren(disabled);
+    } else {
+      const download = async (local) => {
+        for (const action of actions.children) action.disabled = true;
         error.textContent = "";
         try {
-          await enqueue(book);
+          if (local) {
+            const accepted = await sendToPhone([book]);
+            if (!accepted) return;
+            toast("已加入手机下载");
+          } else await enqueue(book);
           if (grid.isConnected) dialog.close();
         } catch (e) {
           error.textContent = message(e);
         } finally {
-          download.disabled = false;
+          for (const action of actions.children) action.disabled = false;
         }
-      },
-      "primary",
-    );
-    download.disabled = settings.loggedIn && !book.downloadable;
-    if (settings.loggedIn && book.downloadable)
-      download.prepend(icon("download"));
-    actions.replaceChildren(download);
+      };
+      if (phone) {
+        actions.classList.add("destinations");
+        actions.replaceChildren(
+          button("下载到 NAS", () => download(false)),
+          button("下载到手机", () => download(true), "primary"),
+        );
+      } else {
+        const nas = button("下载", () => download(false), "primary");
+        nas.prepend(icon("download"));
+        actions.replaceChildren(nas);
+      }
+    }
   } catch (e) {
     error.textContent = message(e);
     actions.replaceChildren(button("重试", () => showBook(summary)));
@@ -670,7 +699,7 @@ async function refreshTasks() {
     $("download-count").textContent = count;
     if (currentView === "downloads") {
       grid.replaceChildren(...tasks.map(taskRow));
-      if (!tasks.length) grid.append(empty("暂无下载"));
+      if (!tasks.length) grid.append(empty(phone ? "暂无 NAS 下载" : "暂无下载"));
     }
     if (count) polling = setTimeout(refreshTasks, 1400);
   } catch (e) {
@@ -683,4 +712,48 @@ async function refreshTasks() {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && settings) refreshTasks();
 });
+// The native client sends a private message port to the NAS page only.
+let phone, pendingPhone;
+window.addEventListener("message", (event) => {
+  if (event.data !== "zhishi-client" || !event.ports[0] || event.source) return;
+  phone = event.ports[0];
+  phone.onmessage = ({ data }) => {
+    const reply = JSON.parse(data);
+    if (reply.type === "state") {
+      for (const item of all("[data-client]")) item.hidden = false;
+      $("server-address").textContent = location.origin;
+      $("phone-folder").textContent = reply.folder || "未选择";
+      $("nas-folder-label").textContent = "NAS 下载目录";
+      $("phone-status").textContent = reply.status || reply.folder || "暂无下载";
+      $("download-folder").querySelector("span").textContent = "NAS 目录";
+      $("lock").textContent = "锁定";
+    } else if (reply.type === "download" && pendingPhone) {
+      pendingPhone(reply);
+      pendingPhone = null;
+    } else if (reply.type === "back") {
+      const dialog = document.querySelector("dialog[open]");
+      if (dialog) dialog.close();
+      else if (selection && !selection.busy) endSelection();
+      else if (currentView && currentView !== "discover") location.hash = "discover";
+      else if (discovery.kind === "search") $("clear-search").click();
+      else phone.postMessage('{"type":"exit"}');
+    }
+  };
+  phone.postMessage('{"type":"ready"}');
+});
+for (const action of all("button[data-command]"))
+  action.onclick = () => phone.postMessage(JSON.stringify({ type: action.dataset.command }));
+
+function sendToPhone(books) {
+  return new Promise((resolve, reject) => {
+    if (pendingPhone) return reject(new Error("请先完成当前操作"));
+    const refs = books.map(({ id, hash }) => ({ id, hash }));
+    phone.postMessage(JSON.stringify({ type: "download", host: settings.host, books: refs }));
+    pendingPhone = ({ error, accepted }) => {
+      if (error) reject(new Error(error));
+      else resolve(accepted ? { added: accepted, accepted } : null);
+    };
+  });
+}
+
 openApp();

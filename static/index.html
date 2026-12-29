@@ -165,6 +165,15 @@
             ><span>下载目录</span>
           </button>
         </div>
+        <div class="task-list" id="phone-task" data-client hidden>
+          <article class="task">
+            <div class="task-main">
+              <h2>手机下载</h2>
+              <p id="phone-status" class="task-meta" aria-live="polite"></p>
+            </div>
+            <button class="quiet" data-command="folder">目录</button>
+          </article>
+        </div>
         <div id="downloads-results" class="task-list"></div>
       </section>
       <section
@@ -175,9 +184,23 @@
       >
         <h1 id="settings-heading">设置</h1>
         <div class="settings-group">
+          <div class="setting" data-client hidden>
+            <div>
+              <h2>NAS 地址</h2>
+              <p id="server-address" class="file-path"></p>
+            </div>
+            <button data-command="server" class="quiet">更改</button>
+          </div>
+          <div class="setting" data-client hidden>
+            <div>
+              <h2>手机下载目录</h2>
+              <p id="phone-folder" class="file-path"></p>
+            </div>
+            <button data-command="folder" class="quiet">更改</button>
+          </div>
           <div class="setting">
             <div>
-              <h2>下载目录</h2>
+              <h2 id="nas-folder-label">下载目录</h2>
               <p id="current-folder" class="file-path"></p>
             </div>
             <button id="pick-folder" class="quiet">更改</button>
@@ -221,9 +244,22 @@
           required
         />
         <button type="submit" class="primary">解锁</button>
+        <button type="button" class="quiet" data-client data-command="server" hidden>更改 NAS 地址</button>
         <p id="access-error" class="form-error" role="alert"></p>
       </form>
     </main>
+    <dialog id="destination-dialog" aria-labelledby="destination-heading">
+      <div class="dialog-top">
+        <h2 id="destination-heading"></h2>
+        <button class="icon-button close" type="button" aria-label="关闭">
+          <svg class="icon"><use href="#i-close" /></svg>
+        </button>
+      </div>
+      <form method="dialog" class="dialog-actions destinations">
+        <button class="quiet" value="nas">下载到 NAS</button>
+        <button class="primary" value="phone">下载到手机</button>
+      </form>
+    </dialog>
     <dialog id="book-dialog" aria-labelledby="detail-heading">
       <div class="dialog-top">
         <button class="icon-button close" type="button" aria-label="关闭">

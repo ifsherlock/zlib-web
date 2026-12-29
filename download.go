@@ -25,6 +25,7 @@ import (
 
 const maxFile = 2 << 30
 const maxJobs = 120
+const downloadTimeout = 30 * time.Minute
 
 type downloadTask struct {
 	ID     string       `json:"id"`
@@ -189,7 +190,7 @@ func (d *downloads) run(ctx context.Context) {
 				if e == nil {
 					break
 				}
-				jobCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+				jobCtx, cancel := context.WithTimeout(ctx, downloadTimeout)
 				name, err := d.process(jobCtx, e)
 				cancel()
 				d.finish(e, name, err)
@@ -267,23 +268,14 @@ func (d *downloads) save(ctx context.Context, e *queueItem) (string, error) {
 		return "", err
 	}
 	defer closeResource(res.Body)
-	if res.ContentLength > maxFile {
-		return "", errors.New("文件超过 2 GB 下载上限")
-	}
 	progress := &progressWriter{dst: f, update: func(bytes int64) {
 		d.mu.Lock()
 		e.task.Bytes, e.task.Total = bytes, max(0, res.ContentLength)
 		d.mu.Unlock()
 	}}
-	n, err := io.Copy(progress, io.LimitReader(res.Body, maxFile+1))
+	n, err := copyDownload(progress, res)
 	if err != nil {
-		return "", errors.New("文件传输中断或磁盘写入失败，可重新下载")
-	}
-	if n > maxFile {
-		return "", errors.New("文件超过 2 GB 下载上限")
-	}
-	if n == 0 || (res.ContentLength >= 0 && n != res.ContentLength) {
-		return "", errors.New("文件未完整接收，可重新下载")
+		return "", err
 	}
 	err = errors.Join(f.Sync(), f.Close())
 	f = nil
@@ -296,6 +288,38 @@ func (d *downloads) save(ctx context.Context, e *queueItem) (string, error) {
 		return "", errors.New("无法发布文件，请检查目录权限和文件系统是否支持硬链接")
 	}
 	return name, nil
+}
+
+var (
+	errFileTooLarge = errors.New("文件超过 2 GB 下载上限")
+	errIncomplete   = errors.New("文件未完整接收，可重新下载")
+	errTransfer     = errors.New("文件传输中断或写入失败，可重新下载")
+)
+
+func copyDownload(dst io.Writer, res *http.Response) (int64, error) {
+	if res.ContentLength > maxFile {
+		return 0, errFileTooLarge
+	}
+	if res.ContentLength == 0 {
+		return 0, errIncomplete
+	}
+	// Never send the overflow byte to the phone, even for chunked responses.
+	n, err := io.Copy(dst, io.LimitReader(res.Body, maxFile))
+	if err != nil {
+		return n, errTransfer
+	}
+	if n == 0 || (res.ContentLength >= 0 && n != res.ContentLength) {
+		return n, errIncomplete
+	}
+	if n == maxFile {
+		var extra [1]byte
+		if _, err := io.ReadFull(res.Body, extra[:]); err == nil {
+			return n, errFileTooLarge
+		} else if err != io.EOF {
+			return n, errTransfer
+		}
+	}
+	return n, nil
 }
 
 type progressWriter struct {

@@ -457,6 +457,9 @@ select {
 .lock-button {
   margin-top: 18px;
 }
+#phone-task {
+  margin-bottom: 16px;
+}
 .task-main {
   flex: 1;
   min-width: 0;
@@ -594,6 +597,14 @@ dialog::backdrop {
   align-items: center;
   gap: 9px;
   margin-top: 15px;
+}
+.destinations {
+  flex-wrap: wrap;
+}
+.destinations button {
+  flex: 1 0 auto;
+  padding-inline: 12px;
+  min-height: 46px;
 }
 .form-error {
   font-size: 13px;

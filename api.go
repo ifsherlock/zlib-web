@@ -46,10 +46,16 @@ func (a *app) routes(static fs.FS) http.Handler {
 	mux.HandleFunc("PUT /api/settings/folder", a.authorize(a.changeFolder))
 	mux.HandleFunc("PUT /api/settings/host", a.withHost(a.changeHost))
 	mux.HandleFunc("GET /api/folders", a.authorize(a.folders))
-	mux.HandleFunc("POST /api/account", a.withHost(a.loginAccount))
-	mux.HandleFunc("DELETE /api/account", a.withHost(a.logoutAccount))
+	mux.HandleFunc("POST /api/account", a.requireHost(a.loginAccount))
+	mux.HandleFunc("DELETE /api/account", a.requireHost(a.logoutAccount))
 	mux.HandleFunc("GET /api/books", a.withHost(a.listBooks))
 	mux.HandleFunc("GET /api/books/{id}/{hash}", a.withHost(a.detail))
+	mux.HandleFunc("POST /api/books/{id}/{hash}/file", a.requireHost(a.streamBook))
+	// GET also matches HEAD. Keep both away from the catch-all static file server.
+	mux.HandleFunc("GET /api/books/{id}/{hash}/file", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		problem(w, http.StatusMethodNotAllowed, errors.New("请使用 POST 下载图书"))
+	})
 	mux.HandleFunc("GET /api/downloads", a.authorize(a.listDownloads))
 	mux.HandleFunc("POST /api/downloads", a.withHost(a.startDownload))
 	mux.HandleFunc("POST /api/downloads/batch", a.withHost(a.startBatch))
@@ -111,12 +117,22 @@ func (a *app) current() preferences {
 
 var errHostChanged = errors.New("服务域名已改变，请刷新页面")
 
-func (a *app) withHost(next func(http.ResponseWriter, *http.Request, preferences)) http.HandlerFunc {
+type hostHandler func(http.ResponseWriter, *http.Request, preferences)
+
+func (a *app) withHost(next hostHandler) http.HandlerFunc {
+	return a.checkHost(next, false)
+}
+
+func (a *app) requireHost(next hostHandler) http.HandlerFunc {
+	return a.checkHost(next, true)
+}
+
+func (a *app) checkHost(next hostHandler, required bool) http.HandlerFunc {
 	return a.authorize(func(w http.ResponseWriter, r *http.Request) {
 		p := a.current()
-		// Never submit a password or cookie to a service selected in another tab.
+		// Never submit credentials or spend quota on a mirror selected in another tab.
 		expected := r.Header.Get("X-Book-Host")
-		if expected != p.Host && (expected != "" || r.URL.Path == "/api/account") {
+		if len(r.Header.Values("X-Book-Host")) > 1 || (required && expected == "") || (expected != "" && expected != p.Host) {
 			problem(w, http.StatusConflict, errHostChanged)
 			return
 		}
@@ -303,11 +319,30 @@ func (a *app) listDownloads(w http.ResponseWriter, _ *http.Request) {
 
 func (a *app) downloadSettings(w http.ResponseWriter, p preferences) (downloadSource, bool) {
 	account := p.session()
-	if account.ID == "" {
+	if account.ID == "" || account.Key == "" {
 		problem(w, 403, errors.New("请先在设置中登录 Z-Library"))
 		return downloadSource{}, false
 	}
 	return downloadSource{host: p.Host, source: a.sourceFor(p.Host), account: account}, true
+}
+
+func (a *app) downloadDetail(w http.ResponseWriter, r *http.Request, p preferences, id, hash string) (downloadSource, catalog.Book, bool) {
+	if !catalog.ValidRef(id, hash) {
+		problem(w, 400, errors.New("图书编号无效"))
+		return downloadSource{}, catalog.Book{}, false
+	}
+	src, ok := a.downloadSettings(w, p)
+	if !ok {
+		return downloadSource{}, catalog.Book{}, false
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	book, err := src.source.Detail(ctx, src.account, id, hash)
+	if err != nil {
+		problem(w, 422, err)
+		return downloadSource{}, catalog.Book{}, false
+	}
+	return src, book, true
 }
 
 func (a *app) startDownload(w http.ResponseWriter, r *http.Request, p preferences) {
@@ -315,19 +350,8 @@ func (a *app) startDownload(w http.ResponseWriter, r *http.Request, p preference
 	if !decode(w, r, &input) {
 		return
 	}
-	if !catalog.ValidRef(input.ID, input.Hash) {
-		problem(w, 400, errors.New("图书编号无效"))
-		return
-	}
-	src, ok := a.downloadSettings(w, p)
+	src, book, ok := a.downloadDetail(w, r, p, input.ID, input.Hash)
 	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-	book, err := src.source.Detail(ctx, src.account, input.ID, input.Hash)
-	if err != nil {
-		problem(w, 422, err)
 		return
 	}
 	task, err := a.queue.add(book, p.Folder, src)
