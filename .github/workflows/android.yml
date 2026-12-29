@@ -1,0 +1,83 @@
+name: Android
+
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', '.github/workflows/android.yml']
+    tags: ['android-v*']
+  pull_request:
+    paths: ['android/**', '.github/workflows/android.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with:
+          gradle-version: '9.9.2'
+      - name: Install Android SDK
+        run: sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0'
+      - name: Test and build
+        run: gradle -p android --no-daemon --max-workers=2 testDebugUnitTest lintRelease assembleRelease
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-unsigned
+          path: android/build/outputs/apk/release/zhishi-nas-release-unsigned.apk
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/android-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-unsigned
+      - name: Check package and version
+        run: |
+          set -euo pipefail
+          sdkmanager 'build-tools;37.0.0'
+          tools="$ANDROID_HOME/build-tools/37.0.0"
+          echo "$tools" >> "$GITHUB_PATH"
+          "$tools/aapt" dump badging zhishi-nas-release-unsigned.apk > badging.txt
+          version=$(sed -n "s/^package: name='dev.zhishi.nas' .*versionName='\([^']*\)'.*/\1/p" badging.txt)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$GITHUB_REF_NAME" == "android-v$version" ]]
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "APK=Zhishi-NAS-$version.apk" >> "$GITHUB_ENV"
+      - name: Sign and verify
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.ANDROID_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/mobile.p12"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$key"
+          apksigner sign --ks "$key" --ks-key-alias zhishi-nas \
+            --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD \
+            --out "$APK" zhishi-nas-release-unsigned.apk
+          apksigner verify --verbose --print-certs "$APK"
+          zipalign -c -P 16 4 "$APK"
+          sha256sum "$APK" > "$APK.sha256"
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" "$APK" "$APK.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --title "芝士读书 NAS $VERSION" \
+            --notes "适用于 Android 13 及以上。安装 APK 后填写芝士读书 Web 服务根地址并输入访问密码。单本和批量下载均可选择手机或 NAS。"

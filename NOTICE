@@ -1,8 +1,17 @@
 Zhishi Web (芝士读书 Web)
 Based on qgming/zlib-app, https://github.com/qgming/zlib-app (MIT).
-Includes its icon and adapts the catalog and download behavior to the web.
-The original Android project's NOTICE follows for attribution. Its Android
-libraries and vendor SDK are not included in this distribution.
+Copyright (c) 2026 qgming. See LICENSE for the full MIT license.
+
+Upstream revision 6ff7196b047608fbd789b405b3c13c80d61b1533:
+- The web icon comes from app/artwork/zhishi.svg. The Android launcher
+  icons come from app/src/main/res/{drawable,mipmap}/.
+- The Android client's filename handling is adapted from
+  core/common/src/main/kotlin/com/qgming/zlib/core/common/FileNames.kt and
+  core/data/src/main/kotlin/com/qgming/zlib/core/data/download/DownloadFileNames.kt.
+
+The web service adapts the upstream catalog and download behavior.
+The original project's NOTICE follows for attribution. Its references to
+Miuix and ITGSA SharedView Kit apply only to the upstream Android app.
 
 芝士读书 (Zlib)
 Copyright (c) 2026 qgming
